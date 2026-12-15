@@ -59,6 +59,29 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$HOME/.local/share/agent-memory/bin/agent-memory-sync\"; [ ! -x \"$f\" ] || \"$f\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$HOME/.local/share/agent-memory/bin/agent-memory-sync\"; [ ! -x \"$f\" ] || \"$f\"",
+            "timeout": 20,
+            "async": true
+          }
+        ]
+      }
     ]
   }
 }
