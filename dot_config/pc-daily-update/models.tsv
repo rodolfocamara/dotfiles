@@ -1,0 +1,7 @@
+# Modelos locais em uso: repositório no Hugging Face, revisão já avaliada e o
+# arquivo local que prova o uso (arquivo ausente: a linha é ignorada).
+# Depois de avaliar uma revisão nova, troque a da segunda coluna.
+handy-computer/parakeet-ultra-gguf	a1539be1b849ea7463b88343e5277b373d0c4ea9	~/.local/share/com.pais.handy/models/parakeet-ultra-Q8_0.gguf
+luizhrocha/parakeet-tdt-0.6b-v3-ptBR-gguf	056f1fb9fadc94fd152735192d80e0d55ade3a30	~/.local/share/com.pais.handy/models/parakeet-v3-ptbr-tagarela-matched-q8.gguf
+onnx-community/pyannote-segmentation-3.0	733a93b6473d019a773298e08cefa686894b1854	~/.local/opt/coxinha/usr/lib/Coxinha/speech/segmentation.onnx
+Wespeaker/wespeaker-voxceleb-resnet34-LM	f0c48c298fd835726c27956a5d617bad7115627e	~/.local/opt/coxinha/usr/lib/Coxinha/speech/wespeaker.onnx

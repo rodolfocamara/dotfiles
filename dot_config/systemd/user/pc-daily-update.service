@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily update of packages, AI tools and extensions
+After=graphical-session.target
+# Notebook na bateria: pula e tenta de novo no próximo disparo.
+ConditionACPower=true
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/pc-daily-update
+TimeoutStartSec=2h
+Nice=10
+IOSchedulingClass=idle

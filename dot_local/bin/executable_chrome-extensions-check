@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Confere se as extensões do Chrome estão em dia com a loja.
+
+O Chrome atualiza as extensões sozinho; este script só pega o caso em que ele
+parou de fazer isso. Como a loja libera aos poucos, atraso curto é normal: só
+vira pendência quando a mesma extensão fica atrás por mais de 7 dias.
+
+Uso: chrome-extensions-check [--all]   (--all lista também as em dia)
+Sai com 0 se está tudo bem, 10 se há pendência (uma por linha), 1 em erro.
+"""
+import json, os, pathlib, platform, sys, time, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+
+LIMIT_DAYS = 7
+home = pathlib.Path.home()
+if platform.system() == "Darwin":
+    roots = [home / "Library/Application Support/Google/Chrome"]
+else:
+    # O chrome-profile separa personal e work em diretórios próprios. Com eles
+    # presentes, ~/.config/google-chrome é só a cópia para importar cookies, que
+    # nunca se atualiza e pareceria parada.
+    split = [home / f".config/google-chrome-{p}" for p in ("personal", "work")]
+    roots = [r for r in split if r.is_dir()] or [home / ".config/google-chrome"]
+state = pathlib.Path(os.environ.get("XDG_STATE_HOME", home / ".local/state")) / "chrome-extensions-check.json"
+
+
+def key(v):
+    return [int(x) if x.isdigit() else 0 for x in v.split(".")]
+
+
+def installed():
+    """{(perfil, id): (nome, versão)} das extensões que vêm da loja."""
+    out = {}
+    for root, prof in [(r, p) for r in roots for p in sorted(r.glob("*/Extensions"))]:
+        label = prof.parent.name if len(roots) == 1 else f"{root.name.rsplit('-', 1)[1]}/{prof.parent.name}"
+        for ext in prof.iterdir():
+            versions = [d for d in ext.iterdir() if (d / "manifest.json").is_file()] if ext.is_dir() else []
+            if not versions:
+                continue
+            m = json.loads(max((d for d in versions), key=lambda d: key(d.name.split("_")[0])).joinpath("manifest.json").read_text("utf-8-sig"))
+            if "clients2.google.com" not in m.get("update_url", ""):
+                continue
+            name = m.get("name", ext.name)
+            out[(label, ext.name)] = (ext.name if name.startswith("__MSG_") else name, m["version"])
+    return out
+
+
+def store(ids, chrome):
+    q = [("response", "updatecheck"), ("prodversion", chrome), ("acceptformat", "crx3")]
+    q += [("x", urllib.parse.urlencode({"id": i, "v": "0"}) + "&uc") for i in ids]
+    req = urllib.request.Request("https://clients2.google.com/service/update2/crx?" + urllib.parse.urlencode(q))
+    with urllib.request.urlopen(req, timeout=30) as r:
+        tree = ET.fromstring(r.read())
+    ns = "{http://www.google.com/update2/response}"
+    return {a.get("appid"): u.get("version") for a in tree.iter(ns + "app") for u in a.iter(ns + "updatecheck") if u.get("version")}
+
+
+def main():
+    present = [r for r in roots if r.is_dir()]
+    if not present:
+        print("Chrome sem perfil nesta máquina")
+        return 0
+    for r in present:
+        os.listdir(r)  # glob engole falta de permissão e pareceria "sem extensões"
+    inst = installed()
+    if not inst:
+        print("nenhuma extensão da loja instalada")
+        return 0
+    last = present[0] / "Last Version"
+    chrome = last.read_text().strip() if last.is_file() else "140.0.0.0"
+    latest = store(sorted({i for _, i in inst}), chrome)
+    old = json.loads(state.read_text()) if state.is_file() else {}
+    now, new, late = time.time(), {}, []
+    for (prof, i), (name, v) in inst.items():
+        lv = latest.get(i)
+        if lv and key(v) < key(lv):
+            k = f"{prof}/{i}"
+            # conta desde a primeira vez que esta versão instalada ficou para trás
+            since = old[k]["since"] if old.get(k, {}).get("version") == v else now
+            new[k] = {"version": v, "since": since}
+            days = (now - since) / 86400
+            if days >= LIMIT_DAYS:
+                late.append(f"{name} ({prof}) {v}, na loja {lv}, há {int(days)} dias")
+            elif "--all" in sys.argv:
+                print(f"atrás há pouco: {name} ({prof}) {v} < {lv}")
+        elif "--all" in sys.argv:
+            print(f"ok: {name} ({prof}) {v}" + ("" if lv else " (a loja não respondeu por ela)"))
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps(new))
+    print("\n".join(late) if late else f"{len(inst)} extensões conferidas, nenhuma parada")
+    return 10 if late else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # rede ou formato novo não pode derrubar a rotina diária
+        print(f"não consegui conferir: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(1)

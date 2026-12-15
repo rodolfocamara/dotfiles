@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# Atualização diária sem agente: pacman, AUR, npm global, CLIs de IA com
+# updater próprio, ferramentas do uv e do mise, plugins do Claude e extensões
+# do pi. Firmware, modelos locais e extensões do Chrome só são conferidos.
+# Avisa no desktop quando algo mudou e chama o webhook do T3 em falha ou
+# pendência nova.
+#
+# Uso: pc-daily-update [--dry-run] [--skip-system] | --test-alert
+#   --skip-system  pula pacman, AUR e firmware (teste em horário de trabalho)
+# Registro: ~/.local/state/pc-daily-update/{history.tsv,logs/}
+set -euo pipefail
+
+dry_run=false
+skip_system=false
+test_alert=false
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run) dry_run=true ;;
+        --skip-system) skip_system=true ;;
+        --test-alert) test_alert=true ;;
+        *) echo "uso: ${0##*/} [--dry-run] [--skip-system] | --test-alert" >&2; exit 2 ;;
+    esac
+done
+if $test_alert && [[ $# -ne 1 ]]; then echo '--test-alert não combina com outras opções' >&2; exit 2; fi
+[[ $(uname -s) == Linux ]] || { echo 'pulo (somente Linux)'; exit 0; }
+command -v pacman >/dev/null 2>&1 || { echo 'pulo (sem pacman)'; exit 0; }
+# paru recusa rodar como root e o npm global mora no home do usuário.
+[[ $EUID -ne 0 ]] || { echo 'Execute como usuário, sem sudo.' >&2; exit 2; }
+umask 077
+# mise e pi leem a configuração do diretório atual; a do home é a global.
+cd "$HOME"
+state_dir=${XDG_STATE_HOME:-"$HOME/.local/state"}/pc-daily-update
+config_dir=${XDG_CONFIG_HOME:-"$HOME/.config"}/pc-daily-update
+errors=()
+changed=()
+pending=()
+
+alert() { # $1 = falha|pendencia|teste, $2 = resumo
+    local hook_file=$config_dir/webhook-url body
+    [[ -r $hook_file ]] || { echo "aviso: sem webhook em $hook_file"; return 1; }
+    body=$(python3 -I -c 'import json,sys
+print(json.dumps({"host":sys.argv[1],"kind":sys.argv[2],"summary":sys.argv[3]}))' \
+        "$(uname -n)" "$1" "$2")
+    # A URL carrega o token: vai pela entrada padrão para não aparecer no ps.
+    printf 'url = "%s"\n' "$(head -1 "$hook_file")" \
+        | curl -fsS --retry 3 --max-time 30 -K - \
+            -H 'Content-Type: application/json' --data-binary "$body" >/dev/null
+}
+
+if $test_alert; then
+    alert teste 'teste do aviso do PC' || { echo 'aviso de teste falhou' >&2; exit 1; }
+    echo 'aviso de teste aceito'
+    exit 0
+fi
+
+if ! $dry_run; then
+    mkdir -p "$state_dir/logs"
+    exec 9>"$state_dir/lock"
+    flock -n 9 || { echo 'pulo (atualização já em execução)'; exit 0; }
+    started=$(date +%s)
+    log=$state_dir/logs/$(date +%Y%m%d-%H%M%S).log
+    # O fd 3 guarda a saída original: o journal recebe só o resumo.
+    exec 3>&1
+    exec >>"$log" 2>&1
+    find "$state_dir/logs" -name '*.log' -mtime +60 -delete
+    # Interrupção no meio (timeout do systemd, erro não previsto) também avisa.
+    trap 'exit 143' TERM INT
+    trap on_exit EXIT
+fi
+
+finished=false
+history_line() { # $1 = estado, $2 = aviso, $3 = resumo
+    local mode=completa
+    ! $skip_system || mode=skip-system
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -Iseconds -d "@$started")" \
+        "$(($(date +%s) - started))s" "$mode" "$1" "$2" "${3//[$'\t\n']/ }" \
+        >> "$state_dir/history.tsv"
+}
+on_exit() {
+    local rc=$? sent=enviado
+    $finished && return
+    trap - EXIT
+    alert falha "Rotina interrompida antes do fim (código $rc). Log: $log" || sent=falhou
+    history_line interrompida "$sent" "código $rc"
+    echo "Interrompida (código $rc). Log: $log" >&3
+}
+
+step() { # $1 = nome, $2 = limite em segundos (0 = sem limite), resto = comando
+    local name=$1 limit=$2 rc=0; shift 2
+    printf '== %s\n' "$name"
+    if $dry_run; then
+        printf '[dry-run] '; printf '%q ' "$@"; printf '\n'
+        return 0
+    fi
+    local cmd=("$@")
+    [[ $limit -eq 0 ]] || cmd=(timeout --kill-after=30 "$limit" "$@")
+    # Fecha o lock e o fd 3: um daemon deixado pelo updater seguraria o lock
+    # até o dia seguinte.
+    "${cmd[@]}" </dev/null 3>&- 9>&- || rc=$?
+    [[ $rc -eq 0 ]] && return 0
+    errors+=("$name (código $rc)")
+    return 1
+}
+
+# CLI com updater próprio: registra a versão quando ela muda.
+self_update() { # $1 = binário, resto = argumentos do update
+    local bin=$1 before after; shift
+    command -v "$bin" >/dev/null 2>&1 || return 0
+    before=$(timeout 60 "$bin" --version 2>/dev/null </dev/null | head -1 || true)
+    step "$bin" 900 "$bin" "$@" || return 0
+    $dry_run && return 0
+    after=$(timeout 60 "$bin" --version 2>/dev/null </dev/null | head -1 || true)
+    if [[ -z $after ]]; then
+        errors+=("$bin não executa depois do update")
+    elif [[ $before != "$after" ]]; then
+        changed+=("$bin ${after#"$bin "}")
+    fi
+}
+
+# Units em falha, `escopo:nome`. Transitórios (app-*, healthcheck de container)
+# ficam de fora: são processos avulsos, não serviços que a atualização quebre.
+failed_units() {
+    local scope unit
+    for scope in system user; do
+        while read -r unit; do
+            [[ -n $unit && $unit != pc-daily-update.service ]] || continue
+            [[ $(systemctl "--$scope" show -p Transient --value -- "$unit" 2>/dev/null) != yes ]] || continue
+            printf '%s:%s\n' "$scope" "$unit"
+        done < <(systemctl "--$scope" --failed --no-legend --plain 2>/dev/null | awk '{print $1}')
+    done | sort
+}
+failed_before=$(failed_units)
+
+# ---------------------------------------------------------------- pacman e AUR
+if ! $skip_system; then
+    system_ok=true
+    # Sem senha interativa: o timer não tem TTY, então falha cedo e avisa.
+    if ! $dry_run && ! sudo -n true 2>/dev/null; then
+        errors+=('sudo pede senha'); system_ok=false
+    fi
+    # Lock presente significa outra transação viva (ou um crash que pede olhar
+    # humano). Apagar aqui poderia corromper o banco do pacman.
+    if [[ -e /var/lib/pacman/db.lck ]]; then
+        errors+=('pacman travado por outra transação (db.lck)'); system_ok=false
+    fi
+    if $system_ok; then
+        # checkupdates sai com 2 quando não há nada; o resto é falha real
+        # (rede, mirror, comando ausente).
+        rc=0; repo=$(checkupdates 2>/dev/null) || rc=$?
+        # Sem limite de tempo: matar o pacman no meio deixa o sistema pela metade.
+        if (( rc == 0 )) && [[ -n $repo ]]; then
+            printf '%s\n' "$repo"
+            if step pacman 0 sudo -n pacman -Syu --noconfirm; then
+                changed+=("$(wc -l <<<"$repo") pacotes")
+            fi
+        elif (( rc != 0 && rc != 2 )); then
+            errors+=('checkupdates')
+        fi
+
+        aur=$(paru -Qua 2>/dev/null || true)
+        if [[ -n $aur ]]; then
+            printf '%s\n' "$aur"
+            if step aur 0 paru -Sua --noconfirm --skipreview; then
+                changed+=("AUR: $(awk '{print $1}' <<<"$aur" | paste -sd ' ')")
+            fi
+        fi
+    fi
+fi
+
+# ------------------------------------------------------- CLIs e ferramentas
+# npm sai com 1 quando há pacotes desatualizados; o JSON é que decide.
+if command -v npm >/dev/null 2>&1; then
+    outdated=$(timeout 300 npm outdated -g --json 2>/dev/null </dev/null || true)
+    mapfile -t pkgs < <(python3 -I -c 'import json,sys
+d=json.loads(sys.stdin.read() or "{}")
+for k,v in d.items():
+    if v.get("current")!=v.get("latest"): print(k+"@latest")' <<<"$outdated")
+    if [[ ${#pkgs[@]} -gt 0 ]]; then
+        # allow-scripts do ~/.npmrc continua valendo para os postinstall.
+        if step npm 1800 npm install -g "${pkgs[@]}"; then
+            changed+=("npm: ${pkgs[*]//@latest/}")
+        fi
+    fi
+fi
+
+self_update agy update
+self_update grok update
+self_update cursor-agent update
+
+if command -v uv >/dev/null 2>&1; then
+    before=$(uv tool list 2>/dev/null | grep -v '^-' || true)
+    step 'uv tools' 1200 uv tool upgrade --all || true
+    after=$(uv tool list 2>/dev/null | grep -v '^-' || true)
+    new=$(comm -13 <(sort <<<"$before") <(sort <<<"$after") | paste -sd ' ')
+    [[ -z $new ]] || changed+=("uv: $new")
+fi
+
+if command -v mise >/dev/null 2>&1; then
+    # Sem --bump: respeita a faixa de versão escrita na configuração.
+    before=$(mise ls --current 2>/dev/null </dev/null | awk '{print $1, $2}' || true)
+    step mise 1200 mise upgrade --yes || true
+    after=$(mise ls --current 2>/dev/null </dev/null | awk '{print $1, $2}' || true)
+    new=$(comm -13 <(sort <<<"$before") <(sort <<<"$after") | paste -sd ' ')
+    [[ -z $new ]] || changed+=("mise: $new")
+fi
+
+if command -v flatpak >/dev/null 2>&1; then
+    step flatpak 1800 flatpak update -y --noninteractive || true
+fi
+
+# ------------------------------------------------- plugins e extensões de IA
+# Só escopo user e habilitados: os embutidos e os sincronizados pela conta
+# (@builtin, @synced, @claudeai-*) se atualizam por lá.
+claude_plugins() {
+    timeout 120 claude plugin list --json 2>/dev/null </dev/null | python3 -I -c 'import json,re,sys
+for p in json.load(sys.stdin):
+    if p.get("scope")=="user" and p.get("enabled") and not re.search(r"@(builtin$|synced$|claudeai-)", p["id"]):
+        print(p["id"], p.get("version", "?"))'
+}
+if command -v claude >/dev/null 2>&1; then
+    for dir in "$HOME/.claude-personal" "$HOME/.claude-work"; do
+        [[ -d $dir/plugins ]] || continue
+        profile=${dir##*/.claude-}
+        # O wrapper em ~/.local/bin/claude troca o CLAUDE_CONFIG_DIR pelo perfil
+        # da pasta atual, a menos que a escolha venha marcada como explícita.
+        export CLAUDE_CONFIG_DIR=$dir CLAUDE_PROFILE_EXPLICIT=1
+        step "catálogo de plugins ($profile)" 300 claude plugin marketplace update || true
+        if before=$(claude_plugins); then
+            while read -r id _; do
+                [[ -n $id ]] || continue
+                step "plugin $id ($profile)" 180 claude plugin update --scope user "$id" || true
+            done <<<"$before"
+            after=$(claude_plugins || true)
+            new=$(comm -13 <(sort <<<"$before") <(sort <<<"$after") | awk '{print $1}' | paste -sd ' ')
+            [[ -z $new ]] || changed+=("plugins ($profile): $new")
+        else
+            errors+=("lista de plugins ($profile)")
+        fi
+        unset CLAUDE_CONFIG_DIR CLAUDE_PROFILE_EXPLICIT
+    done
+fi
+
+if command -v pi >/dev/null 2>&1; then
+    step 'extensões do pi' 600 pi update --extensions --no-approve || true
+fi
+
+# ---------------------------------------------------- conferências (só leitura)
+# Nenhuma destas vira falha: sem rede ou com formato novo, fica no registro.
+if ! $skip_system && command -v fwupdmgr >/dev/null 2>&1; then
+    # A lista vem do fwupd-refresh.timer. Instalar firmware é sempre manual.
+    echo '== firmware'
+    firmware=$(timeout 120 fwupdmgr get-updates --json 2>/dev/null </dev/null | python3 -I -c 'import json,sys
+for d in json.load(sys.stdin).get("Devices", []):
+    for r in d.get("Releases", [])[:1]:
+        print("firmware: %s %s -> %s" % (d.get("Name"), d.get("Version"), r.get("Version")))' 2>/dev/null) \
+        || echo 'não consegui conferir'
+    printf '%s\n' "${firmware:-nenhum disponível}"
+    [[ -z $firmware ]] || mapfile -t -O "${#pending[@]}" pending <<<"$firmware"
+fi
+
+models_seen=$state_dir/models-seen
+new_models=()
+if command -v hf-models-check >/dev/null 2>&1; then
+    echo '== modelos locais'
+    models=$(timeout 300 hf-models-check </dev/null) || true
+    while IFS=$'\t' read -r revision text; do
+        [[ -n $revision ]] || continue
+        echo "revisão nova: $text"
+        # Uma revisão avisa uma vez só; a avaliada entra em models.tsv.
+        ! grep -qxF "$revision" "$models_seen" 2>/dev/null || continue
+        pending+=("modelo: $text")
+        new_models+=("$revision")
+    done <<<"$models"
+fi
+
+if command -v chrome-extensions-check >/dev/null 2>&1; then
+    # O Chrome atualiza sozinho; aqui só se descobre se ele parou.
+    echo '== extensões do Chrome'
+    if $dry_run; then
+        echo '[dry-run] chrome-extensions-check' # grava estado próprio
+    else
+        rc=0; extensions=$(timeout 120 chrome-extensions-check 2>&1 </dev/null) || rc=$?
+        printf '%s\n' "$extensions"
+        if (( rc == 10 )); then
+            while read -r line; do pending+=("extensão parada: $line"); done <<<"$extensions"
+        fi
+    fi
+fi
+
+# ------------------------------------------------------------------ validação
+$dry_run && exit 0
+
+# Driver para todo kernel instalado e nada quebrado pela atualização.
+reboot=false
+[[ -d /usr/lib/modules/$(uname -r) ]] || reboot=true
+# Userspace NVIDIA novo com módulo antigo carregado: nvidia-smi falha até o reboot.
+if command -v nvidia-smi >/dev/null 2>&1 && ! nvidia-smi -L >/dev/null 2>&1; then reboot=true; fi
+# Captura antes do grep: com pipefail, grep -q fecha o pipe e o SIGPIPE do
+# dkms viraria falso negativo.
+dkms_out=$(dkms status 2>/dev/null || true)
+if grep -q '^nvidia' <<<"$dkms_out"; then
+    for kdir in /usr/lib/modules/*/; do
+        k=$(basename "$kdir")
+        [[ -e $kdir/vmlinuz ]] || continue
+        grep -q "^nvidia/.*, $k, .*installed" <<<"$dkms_out" || errors+=("NVIDIA ausente em $k")
+    done
+fi
+failed_after=$(failed_units)
+[[ -z $failed_before ]] || printf 'já em falha antes da rotina:\n%s\n' "$failed_before"
+new=$(comm -13 <(printf '%s\n' "$failed_before") <(printf '%s\n' "$failed_after") | paste -sd ' ')
+[[ -z $new ]] || errors+=("units que passaram a falhar: $new")
+pacnew=$({ pacdiff -o 2>/dev/null || true; } | wc -l)
+
+# --------------------------------------------------------------------- resumo
+join() { local first=$1; shift; printf '%s' "$first" "${@/#/; }"; }
+summary=''
+[[ ${#changed[@]} -eq 0 ]] || summary+="Atualizado: $(join "${changed[@]}"). "
+[[ $pacnew -eq 0 ]] || summary+="$pacnew .pacnew para revisar. "
+$reboot && summary+='Reinicie para usar o kernel novo. '
+[[ ${#pending[@]} -eq 0 ]] || summary+="Pendências: $(join "${pending[@]}"). "
+[[ ${#errors[@]} -eq 0 ]] || summary+="Falhas: $(join "${errors[@]}"). Log: $log"
+summary=${summary:-Nada para atualizar.}
+
+printf '===== %s\n' "$summary"
+printf '%s\n' "$summary" >&3
+date -Iseconds > "$state_dir/last-run"
+printf '%s\n' "$summary" > "$state_dir/last-summary"
+
+if [[ $summary != 'Nada para atualizar.' ]] && command -v notify-send >/dev/null 2>&1; then
+    urgency=normal
+    [[ ${#errors[@]} -eq 0 ]] || urgency=critical
+    notify-send --app-name=pc-daily-update --icon=system-software-update \
+        --urgency="$urgency" 'Atualização diária' "$summary" || true
+fi
+
+# Cada falha ou pendência avisa uma vez e só se repete depois de 7 dias. O
+# controle é por item, `época<TAB>item`: resolver um não reenvia os outros.
+alerts=$state_dir/last-alerts
+now=$(date +%s)
+declare -A alerted=()
+if [[ -r $alerts ]]; then
+    while IFS=$'\t' read -r when key; do alerted[$key]=$when; done < "$alerts"
+fi
+keys=()
+for item in "${errors[@]}"; do keys+=("falha: $item"); done
+# "há N dias" muda todo dia e faria o mesmo aviso parecer novo.
+for item in "${pending[@]}"; do keys+=("pendencia: $(sed -E 's/, há [0-9]+ dias//' <<<"$item")"); done
+due=false
+for key in "${keys[@]}"; do
+    (( now - ${alerted[$key]:-0} < 7 * 86400 )) || { due=true; alerted[$key]=$now; }
+done
+alert_state=nenhum
+if $due; then
+    kind=pendencia
+    [[ ${#errors[@]} -eq 0 ]] || kind=falha
+    if alert "$kind" "$summary"; then
+        alert_state=enviado
+        [[ ${#new_models[@]} -eq 0 ]] || printf '%s\n' "${new_models[@]}" >> "$models_seen"
+    else
+        alert_state=falhou
+        echo 'aviso: webhook do T3 não respondeu' >&3
+    fi
+elif [[ ${#keys[@]} -gt 0 ]]; then
+    alert_state=repetido
+fi
+# Aviso que não saiu não é marcado: tenta de novo na próxima execução.
+if [[ $alert_state != falhou ]]; then
+    # O teste sem sistema não conferiu tudo, então não esquece os outros itens.
+    ! $skip_system || keys=("${!alerted[@]}")
+    : > "$alerts.new"
+    for key in "${keys[@]}"; do printf '%s\t%s\n' "${alerted[$key]}" "$key" >> "$alerts.new"; done
+    mv "$alerts.new" "$alerts"
+fi
+
+status=ok
+[[ ${#pending[@]} -eq 0 ]] || status=pendencia
+[[ ${#errors[@]} -eq 0 ]] || status=falha
+history_line "$status" "$alert_state" "$summary"
+finished=true
+[[ ${#errors[@]} -eq 0 ]]
