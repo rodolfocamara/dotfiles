@@ -29,7 +29,8 @@ jobs:
         run: |
           mapfile -t files < <(git ls-files '*.sh' | grep -v '\.tmpl$')
           printf 'Verificando %d scripts\n' "${#files[@]}"
-          shellcheck -f gcc "${files[@]}" dot_local/bin/executable_disk-maintenance
+          shellcheck -f gcc "${files[@]}" dot_local/bin/executable_disk-maintenance \
+            dot_local/bin/executable_pc-daily-update
 
       # `bash -n` pega erro de sintaxe que o shellcheck deixa passar em arquivo
       # que ele decide não analisar (shebang exótico, por exemplo).

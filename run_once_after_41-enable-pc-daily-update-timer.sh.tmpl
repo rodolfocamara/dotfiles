@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+{{ if and (eq .chezmoi.os "linux") (lookPath "pacman") }}
+# O timer precisa de reload explícito: o --user não observa arquivos novos.
+systemctl --user daemon-reload
+systemctl --user enable --now pc-daily-update.timer
+
+# A rotina lê a lista de firmware que este timer baixa; instalar é manual.
+# Unit de sistema: sem sudo disponível, avisa em vez de travar o apply.
+if systemctl cat fwupd-refresh.timer >/dev/null 2>&1 \
+    && ! systemctl is-enabled --quiet fwupd-refresh.timer; then
+    sudo -n systemctl enable --now fwupd-refresh.timer 2>/dev/null \
+        || echo 'aviso: rode "sudo systemctl enable --now fwupd-refresh.timer"' >&2
+fi
+{{ end }}

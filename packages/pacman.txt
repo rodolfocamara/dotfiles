@@ -43,6 +43,11 @@ podman
 jq
 ddcutil
 
+# Atualização diária — ver docs/daily-update.md
+# pacman-contrib: checkupdates e pacdiff; fwupd: só para avisar de firmware
+pacman-contrib
+fwupd
+
 # Jogos. O Proton (DXVK/VKD3D, D3D traduzido pra Vulkan) vem dentro do próprio
 # Steam, então o que precisa vir do pacman é só o entorno.
 #

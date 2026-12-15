@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Avisa quando um modelo local em uso ganha revisão nova no Hugging Face.
+
+Só compara: trocar o modelo muda a qualidade da transcrição e precisa de
+ouvido humano. A lista fica em ~/.config/pc-daily-update/models.tsv.
+
+Uso: hf-models-check [lista.tsv]
+Saída 10: revisões novas no stdout, uma por linha, `repo@revisão<TAB>resumo`.
+Saída 0: tudo na revisão avaliada. Saída 1: algum modelo não pôde ser conferido.
+"""
+import json
+import pathlib
+import sys
+import urllib.request
+
+API = "https://huggingface.co/api/models/"
+# Mudança só nestes não altera o resultado do modelo.
+DOCS = {"README.md", ".gitattributes", "LICENSE", "NOTICE"}
+
+
+def get(path):
+    with urllib.request.urlopen(API + path, timeout=30) as r:
+        return json.load(r)
+
+
+def files(repo, rev):
+    tree = get(f"{repo}/tree/{rev}?recursive=1")
+    return {f["path"]: f.get("lfs", f)["oid"] for f in tree if f["type"] == "file"}
+
+
+def main():
+    default = pathlib.Path.home() / ".config/pc-daily-update/models.tsv"
+    table = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else default
+    new = failed = False
+    for line in table.read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        repo, known, local = line.split("\t")
+        if not pathlib.Path(local).expanduser().exists():
+            print(f"fora de uso: {repo}", file=sys.stderr)
+            continue
+        try:
+            head = get(repo)["sha"]
+            if head == known:
+                print(f"ok: {repo}", file=sys.stderr)
+                continue
+            old, cur = files(repo, known), files(repo, head)
+        except Exception as e:  # um repositório fora do ar não esconde os outros
+            print(f"não consegui conferir {repo}: {type(e).__name__}: {e}", file=sys.stderr)
+            failed = True
+            continue
+        diff = sorted(p for p in old.keys() | cur.keys() if old.get(p) != cur.get(p) and p not in DOCS)
+        what = "mudou " + ", ".join(diff) if diff else "só documentação"
+        print(f"{repo}@{head}\t{repo} {head[:8]} ({what})")
+        new = True
+    return 10 if new else int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily system update at 07:00
+
+[Timer]
+OnCalendar=*-*-* 07:00
+RandomizedDelaySec=10min
+# PC desligado às 7h: roda logo depois do próximo login.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
