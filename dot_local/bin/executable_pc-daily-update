@@ -244,6 +244,24 @@ if command -v pi >/dev/null 2>&1; then
     step 'extensões do pi' 600 pi update --extensions --no-approve || true
 fi
 
+# A expansão também pode ser executada sozinha, sem repetir o upgrade geral.
+extras_mode=--apply
+$dry_run && extras_mode=--dry-run
+echo '== ferramentas avulsas e editores'
+rc=0
+extras=$(timeout 600 "$HOME/.local/bin/pc-update-extras" "$extras_mode" </dev/null 3>&- 9>&-) || rc=$?
+printf '%s\n' "$extras"
+while IFS=$'\t' read -r kind item; do
+    case "$kind" in
+        changed) changed+=("$item") ;;
+        pending) pending+=("$item") ;;
+    esac
+done < <(LC_ALL=C sort -u <<<"$extras")
+if (( rc != 0 )); then
+    errors+=("pc-update-extras (código $rc)")
+    if $dry_run; then exit "$rc"; fi
+fi
+
 # ---------------------------------------------------- conferências (só leitura)
 # Nenhuma destas vira falha: sem rede ou com formato novo, fica no registro.
 if ! $skip_system && command -v fwupdmgr >/dev/null 2>&1; then
@@ -326,13 +344,6 @@ printf '%s\n' "$summary" >&3
 date -Iseconds > "$state_dir/last-run"
 printf '%s\n' "$summary" > "$state_dir/last-summary"
 
-if [[ $summary != 'Nada para atualizar.' ]] && command -v notify-send >/dev/null 2>&1; then
-    urgency=normal
-    [[ ${#errors[@]} -eq 0 ]] || urgency=critical
-    notify-send --app-name=pc-daily-update --icon=system-software-update \
-        --urgency="$urgency" 'Atualização diária' "$summary" || true
-fi
-
 # Cada falha ou pendência avisa uma vez e só se repete depois de 7 dias. O
 # controle é por item, `época<TAB>item`: resolver um não reenvia os outros.
 alerts=$state_dir/last-alerts
@@ -345,15 +356,32 @@ keys=()
 for item in "${errors[@]}"; do keys+=("falha: $item"); done
 # "há N dias" muda todo dia e faria o mesmo aviso parecer novo.
 for item in "${pending[@]}"; do keys+=("pendencia: $(sed -E 's/, há [0-9]+ dias//' <<<"$item")"); done
-due=false
+due=()
 for key in "${keys[@]}"; do
-    (( now - ${alerted[$key]:-0} < 7 * 86400 )) || { due=true; alerted[$key]=$now; }
+    if (( now - ${alerted[$key]:-0} >= 7 * 86400 )); then
+        due+=("$key")
+        alerted[$key]=$now
+    fi
 done
+# O histórico guarda tudo. O desktop e o webhook só recebem novidades.
+notice=()
+if (( ${#changed[@]} )); then notice+=("Atualizado: $(join "${changed[@]}")"); fi
+if (( pacnew )); then notice+=("$pacnew .pacnew para revisar"); fi
+if $reboot; then notice+=("Reinicie para usar o kernel novo"); fi
+notice+=("${due[@]}")
+if (( ${#notice[@]} )) && command -v notify-send >/dev/null 2>&1; then
+    urgency=normal
+    [[ ${#errors[@]} -eq 0 ]] || urgency=critical
+    notify-send --app-name=pc-daily-update --icon=system-software-update \
+        --urgency="$urgency" 'Atualização diária' "$(join "${notice[@]}")" || true
+fi
 alert_state=nenhum
-if $due; then
+if (( ${#due[@]} )); then
     kind=pendencia
-    [[ ${#errors[@]} -eq 0 ]] || kind=falha
-    if alert "$kind" "$summary"; then
+    for key in "${due[@]}"; do
+        [[ $key != "falha: "* ]] || kind=falha
+    done
+    if alert "$kind" "$(join "${due[@]}"). Log: $log"; then
         alert_state=enviado
         [[ ${#new_models[@]} -eq 0 ]] || printf '%s\n' "${new_models[@]}" >> "$models_seen"
     else

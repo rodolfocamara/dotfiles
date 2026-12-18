@@ -1,0 +1,374 @@
+#!/usr/bin/python3 -I
+"""Confere ferramentas fora dos gerenciadores. Só --apply permite trocas."""
+import argparse
+import concurrent.futures
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import tomllib
+import urllib.request
+
+from packaging.version import Version
+
+HOME = Path.home()
+BIN = HOME / ".local/bin"
+SHARE = HOME / ".local/share"
+STATE = Path(os.getenv("XDG_STATE_HOME", HOME / ".local/state")) / "pc-daily-update"
+CONFIG = Path(os.getenv("XDG_CONFIG_HOME", HOME / ".config")) / "pc-daily-update"
+NUMBER = r"\d+\.\d+\.\d+"
+TOOLS = {
+    "actionlint": ("rhysd/actionlint", "-version"),
+    "age": ("FiloSottile/age", "--version"),
+    "bao": ("openbao/openbao", "version"),
+    "cloudflared": ("cloudflare/cloudflared", "--version"),
+    "cosign": ("sigstore/cosign", "version"),
+    "govc": ("vmware/govmomi", "version"),
+    "kind": ("kubernetes-sigs/kind", "version"),
+    "oras": ("oras-project/oras", "version"),
+    "supabase": ("supabase/cli", "--version"),
+    "talosctl": ("siderolabs/talos", "version --client"),
+}
+# Lista fechada. Ferramentas com daemon, credenciais ou vínculo com cluster
+# ficam em modo consulta. Nunca seguir links de um gerenciador de versões.
+ASSETS = {"cosign": "cosign-linux-amd64", "oras": "oras_{}_linux_amd64.tar.gz"}
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL,
+                                   stdin=subprocess.DEVNULL, timeout=20).strip()
+
+
+def get(url, body=None):
+    headers = {"User-Agent": "pc-update-extras/1", "Accept": "application/json;api-version=7.2-preview.1" if body else "*/*"}
+    if body:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers)
+    return urllib.request.urlopen(req, timeout=18)
+
+
+def api(url):
+    with get(url) as response:
+        return json.load(response)
+
+
+def release(repo):
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        raise ValueError
+    url = f"https://github.com/{repo}/releases/latest"
+    target = run("curl", "-qfsSIL", "--proto", "=https", "--max-time", "16",
+                 "-o", "/dev/null", "-w", "%{url_effective}", url)
+    return Version(target.split("/releases/tag/")[1])
+
+
+def report(name, old, new, note=""):
+    if Version(str(old)) < Version(str(new)):
+        print(f"pending\t{name} {old} → {new}{note}", flush=True)
+
+
+def version(path, flags):
+    output = run(path, *flags.split())
+    return Version(re.search(NUMBER, output)[0])
+
+
+def replace(path, old, new, apply):
+    name = path.name
+    msg = f"{name} {old} → {new}"
+    if not apply:
+        print("plan\t" + msg)
+        return
+    backup = STATE / "backups"
+    backup.mkdir(parents=True, exist_ok=True)
+    dest = Path(tempfile.mkdtemp(prefix=name + "-", dir=backup))
+    original = path.stat()
+    if original.st_uid != os.getuid() or original.st_nlink != 1 or path.is_symlink():
+        raise ValueError
+    shutil.copy2(path, dest / name)
+    # A troca é atômica no mesmo volume. O processo em uso mantém o inode antigo.
+    with tempfile.TemporaryDirectory(dir=BIN) as tmp:
+        candidate = Path(tmp) / name
+        if name == "chezmoi":
+            candidate.symlink_to("/usr/bin/chezmoi")
+            flags = "--version"
+        else:
+            repo, flags = TOOLS[name]
+            data = api(f"https://api.github.com/repos/{repo}/releases/latest")
+            if data["tag_name"] != f"v{new}" or data["prerelease"] or data["draft"]:
+                raise ValueError
+            filename = ASSETS[name].format(new)
+            asset = next(a for a in data["assets"] if a["name"] == filename)
+            url = f"https://github.com/{repo}/releases/download/v{new}/{filename}"
+            if asset["browser_download_url"] != url:
+                raise ValueError
+            payload = Path(tmp) / "download"
+            with get(url) as response, payload.open("wb") as out:
+                shutil.copyfileobj(response, out)
+            with payload.open("rb") as stream:
+                if "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() != asset["digest"]:
+                    raise ValueError
+            if name == "oras":
+                with tarfile.open(payload) as archive:
+                    member = archive.getmember(name)
+                    if not member.isfile():
+                        raise ValueError
+                    with archive.extractfile(member) as src, candidate.open("wb") as out:
+                        shutil.copyfileobj(src, out)
+            else:
+                payload.rename(candidate)
+            candidate.chmod(original.st_mode & 0o755)
+        current = path.lstat()
+        if (version(candidate, flags) != new or not os.path.samestat(current, original)
+                or current.st_mtime_ns != original.st_mtime_ns):
+            raise ValueError
+        candidate.replace(path)
+    print("changed\t" + msg, flush=True)
+
+
+def cli(name, apply, holds):
+    path = BIN / name
+    if not path.is_file():
+        return
+    if name == "chezmoi":
+        system = Path("/usr/bin/chezmoi")
+        if path.resolve() == system:
+            return
+        old = version(path, "--version")
+        if not system.exists() or run("pacman", "-Qqo", system) != "chezmoi":
+            report(name, old, release("twpayne/chezmoi"))
+            return
+        new = version(system, "--version")
+    else:
+        repo, flags = TOOLS[name]
+        old, new = version(path, flags), release(repo)
+    if new <= old:
+        return
+    if (name in ASSETS or name == "chezmoi") and old.major == new.major and not (
+        path.is_symlink() or name in holds or platform.machine() != "x86_64"
+    ):
+        replace(path, old, new, apply)
+    else:
+        report(name, old, new, " (fixado)" if name in holds else "")
+
+
+def azure():
+    root = HOME / ".azure/cliextensions"
+    if not root.is_dir():
+        return
+    core = Version(run("pacman", "-Q", "azure-cli").split()[1].split("-")[0])
+    index = api("https://aka.ms/azure-cli-extension-index-v1")["extensions"]
+    for folder in sorted(root.iterdir()):
+        if not folder.is_dir():
+            continue
+        def check():
+            dist = next(folder.glob(folder.name.replace("-", "_") + "-*.dist-info/METADATA"))
+            old = re.search(r"(?m)^Version: (\S+)", dist.read_text())[1]
+            versions = []
+            for item in index[folder.name]:
+                meta = item["metadata"]
+                v = Version(meta["version"])
+                if not v.is_prerelease and Version(meta.get("azext.minCliCoreVersion") or "0") <= core <= Version(meta.get("azext.maxCliCoreVersion") or "999"):
+                    versions.append(v)
+            report("az/" + folder.name, old, max(versions))
+        guard("az/" + folder.name, check)
+
+
+def mason(file):
+    source = json.loads(file.read_text())["source"]["id"]
+    package, old = source.rsplit("@", 1)
+    if package.startswith("pkg:github/"):
+        new = release(package.removeprefix("pkg:github/"))
+    elif package == "pkg:npm/%40vtsls/language-server":
+        new = api("https://registry.npmjs.org/@vtsls/language-server/latest")["version"]
+    else:
+        raise ValueError
+    report("Mason/" + file.parent.name, old, new)
+
+
+def zed():
+    root = SHARE / "zed/extensions/installed"
+    if root.exists():
+        with get("https://raw.githubusercontent.com/zed-industries/extensions/main/extensions.toml") as response:
+            index = tomllib.loads(response.read().decode())
+        for file in sorted(root.glob("*/extension.toml")):
+            name = file.parent.name
+            guard("Zed/" + name, lambda: report("Zed/" + name, tomllib.loads(file.read_text())["version"], index[name]["version"]))
+
+
+def extension(editor, item):
+    name = item["identifier"]["id"]
+    if not re.fullmatch(r"[\w-]+\.[\w-]+", name):
+        raise ValueError
+    if editor == "antigravity-ide":
+        base = "https://open-vsx.org/api/" + name.replace(".", "/") + "/"
+        data = api(base + "latest")
+        if data.get("preRelease"):
+            for v in sorted((Version(s) for s in data["allVersions"] if re.fullmatch(NUMBER, s)), reverse=True)[:12]:
+                data = api(base + str(v))
+                if not data.get("preRelease"):
+                    break
+            else:
+                raise ValueError
+        new = data["version"]
+        engine = data["engines"]["vscode"]
+        current = json.loads(Path("/opt/antigravity-ide/resources/app/package.json").read_text())["version"]
+        note = f" (requer {engine})" if engine.startswith("^") and Version(re.search(NUMBER, engine)[0]) > Version(current) else ""
+    else:
+        host = "marketplace.cursorapi.com" if editor == "cursor" else "marketplace.visualstudio.com"
+        body = {"filters": [{"criteria": [{"filterType": 7, "value": name}]}], "flags": 17}
+        with get(f"https://{host}/_apis/public/gallery/extensionquery", json.dumps(body).encode()) as response:
+            rows = json.load(response)["results"][0]["extensions"][0]["versions"]
+        new = max(Version(r["version"]) for r in rows if re.fullmatch(NUMBER, r["version"])
+                  and r.get("targetPlatform") in (None, "universal", "linux-x64", "undefined")
+                  and not any(p["key"] == "Microsoft.VisualStudio.Code.PreRelease" and p["value"] == "true" for p in r.get("properties") or []))
+        note = " (conferir compatibilidade)"
+    report(editor + "/" + name, item["version"], new, note)
+
+
+def editor_extensions(editor):
+    file = HOME / ("." + editor) / "extensions/extensions.json"
+    if file.exists():
+        for item in json.loads(file.read_text()):
+            guard(editor + "/" + item["identifier"]["id"], extension, editor, item)
+
+
+def runtimes(tool):
+    # Só aliases por série. Não carregar configurações nem hooks de projetos.
+    root = SHARE / "mise/installs" / tool
+    if not root.exists():
+        return
+    if tool == "node":
+        versions = [Version(row["version"]) for row in api("https://nodejs.org/dist/index.json") if re.fullmatch("v" + NUMBER, row["version"])]
+    elif tool == "go":
+        versions = [Version(row["version"][2:]) for row in api("https://go.dev/dl/?mode=json&include=all") if row["stable"]]
+    for path in sorted(root.iterdir()):
+        pattern = {"java": r"(?:temurin-)?\d+", "node": r"\d+", "go": r"\d+\.\d+"}[tool]
+        if not path.is_symlink() or not re.fullmatch(pattern, path.name):
+            continue
+        old = Version(path.resolve().name.removeprefix("temurin-").split("+")[0])
+        if tool == "java":
+            url = f"https://api.adoptium.net/v3/info/release_versions?project=jdk&release_type=ga&version=%5B{old.major},{old.major+1}%29&page_size=1"
+            new = Version(api(url)["versions"][0]["semver"].split("+")[0])
+        else:
+            new = max(v for v in versions if v.major == old.major and (tool != "go" or v.minor == old.minor))
+        report(f"mise/{tool}/{path.name}", old, new, " (projeto)")
+
+
+def python_uv():
+    root = SHARE / "uv/python"
+    if not root.exists():
+        return
+    with get("https://www.python.org/ftp/python/") as response:
+        versions = [Version(s) for s in re.findall(r'href="(' + NUMBER + ')/"', response.read().decode())]
+    for path in sorted(root.glob("cpython-*-linux-*")):
+        if path.is_symlink():
+            old = Version(path.resolve().name.split("-")[1])
+            report("uv/Python", old, max(v for v in versions if v.release[:2] == old.release[:2]))
+
+
+def guard(label, func, *args):
+    try:
+        func(*args)
+    except Exception as exc:
+        print(f"pending\t{label}: conferir ({type(exc).__name__})", flush=True)
+
+
+def lazy():
+    root = SHARE / "nvim/lazy"
+    if not root.exists():
+        return
+    lock = json.loads((HOME / ".config/nvim/lazy-lock.json").read_text())
+    def inspect(folder):
+        try:
+            entry = lock[folder.name]
+            repo = run("git", "-C", folder, "remote", "get-url", "origin")
+            if not re.fullmatch(r"https://github.com/[\w.-]+/[\w.-]+", repo):
+                return "incerto"
+            head = run("git", "-C", folder, "rev-parse", "HEAD")
+            if head != entry["commit"]:
+                return "fora do lock"
+            ref = "refs/heads/" + entry["branch"]
+            remote = run("git", "-c", "credential.helper=", "ls-remote", "--refs", repo, ref).split()[0]
+            return "branch mudou" if remote != head else "ok"
+        except Exception:
+            return "incerto"
+    folders = sorted(p for p in root.iterdir() if p.is_dir())
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(inspect, folders))
+    for status in ("branch mudou", "fora do lock", "incerto"):
+        names = [p.name for p, value in zip(folders, results) if value == status]
+        if names:
+            print(f"pending\tLazyVim ({status}, revisar pins): {', '.join(names)}")
+
+
+def bitwarden():
+    # Evita inicializar o cofre. Só lê a versão do manifesto embutido.
+    import mmap
+    with (BIN / "bw").open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        old = re.search(rb'"name":\s*"@bitwarden/cli".{0,512}?"version":\s*"([0-9.]+)"', data, re.S)[1].decode()
+    report("bw", old, api("https://registry.npmjs.org/@bitwarden/cli/latest")["version"])
+
+
+def other_jobs():
+    sdk = HOME / ".local/google-cloud-sdk/VERSION"
+    jobs = {
+        BIN / "bw": bitwarden,
+        BIN / "herdr": lambda: report("herdr", version(BIN / "herdr", "--version"), api("https://herdr.dev/latest.json")["version"]),
+        sdk: lambda: report("gcloud", sdk.read_text().strip(), api("https://dl.google.com/dl/cloudsdk/channels/rapid/components-2.json")["version"]),
+        Path("/usr/bin/code"): lambda: report("VS Code (AUR)", run("pacman", "-Q", "visual-studio-code-bin").split()[1].split("-")[0], api("https://update.code.visualstudio.com/api/releases/stable")[0]),
+        SHARE / "nvim/lazy": lazy,
+    }
+    for file in sorted((HOME / ".local/opt").glob("*/*.AppImage")):
+        if file.parent.name == "t3code-nightly":
+            continue
+        if file.name.startswith("Meetily-"):
+            jobs[file] = lambda f=file: report("Meetily", re.search(NUMBER, f.name)[0], release("Zackriya-Solutions/meetily"), " (build local)")
+        elif file.name == "Buzz.AppImage":
+            jobs[file] = lambda: print(f"pending\tBuzz: versão local incerta, publicada {release('chidiwilliams/buzz')}")
+        else:
+            jobs[file] = lambda f=file: print(f"pending\tAppImage sem fonte confirmada: {f.name}")
+    if (BIN / "dbdelve").exists():
+        jobs[BIN / "dbdelve"] = lambda: print(f"pending\tdbdelve: verificar atualização interna, publicada {release('ShayanAbbas1/dbdelve')}")
+    models = SHARE / "com.pais.handy/models"
+    table = CONFIG / "models.tsv"
+    known = table.read_text().splitlines() if table.exists() else []
+    for file in models.glob("*.gguf"):
+        if not any(line and not line.startswith("#") and Path(line.split("\t")[-1]).expanduser() == file for line in known):
+            print(f"pending\tModelo sem revisão cadastrada: {file.name}")
+    return [(p.name, job) for p, job in jobs.items() if p.exists()]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    if os.getuid() == 0 or not shutil.which("pacman"):
+        parser.error("requer usuário comum no Arch")
+    os.umask(0o077)
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    if args.apply:
+        STATE.mkdir(parents=True, exist_ok=True)
+        lock = (STATE / "extras.lock").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    file = CONFIG / "hold"
+    holds = file.read_text().split() if file.exists() else []
+    jobs = [(name, cli, name, args.apply, holds) for name in [*TOOLS, "chezmoi"]]
+    jobs += [("Azure CLI", azure), ("Zed", zed), ("uv/Python", python_uv)]
+    jobs += [(editor, editor_extensions, editor) for editor in ("vscode", "cursor", "antigravity-ide")]
+    jobs += [(tool, runtimes, tool) for tool in ("java", "go", "node")]
+    jobs += [("Mason/" + f.parent.name, mason, f) for f in (SHARE / "nvim/mason/packages").glob("*/mason-receipt.json")]
+    jobs += other_jobs()
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        list(pool.map(lambda job: guard(*job), jobs))
+
+
+if __name__ == "__main__":
+    main()
