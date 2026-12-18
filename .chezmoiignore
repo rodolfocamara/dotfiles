@@ -130,6 +130,7 @@ scripts/install-packages.windows.ps1
 .config/systemd/user/disk-maintenance.timer
 # Atualização diária: pacman, AUR e systemd --user. Ver docs/daily-update.md.
 .local/bin/pc-daily-update
+.local/bin/pc-update-extras
 .local/bin/hf-models-check
 .local/bin/chrome-extensions-check
 .config/pc-daily-update/
